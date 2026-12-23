@@ -272,7 +272,7 @@ function ensureUserRecord(userId) {
 }
 
 // Keep Primary Rule (routes[0]) in sync with top-level user settings
-function syncPrimaryRoute(userId) {
+function syncPrimaryRoute(userId, syncActive = false) {
   const u = ensureUserRecord(userId);
   if (u.source === 'Not Set' && u.routes.length === 0) return;
 
@@ -310,7 +310,9 @@ function syncPrimaryRoute(userId) {
     r0.removeLinks = u.removeLinks !== false;
     r0.header = u.header || '';
     r0.footer = u.footer || '';
-    r0.isActive = Boolean(u.isActive);
+    if (syncActive || u.routes.length === 1) {
+      r0.isActive = Boolean(u.isActive);
+    }
   }
 }
 
@@ -407,6 +409,12 @@ function escapeHtml(str) {
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;');
+}
+
+function safeTruncate(str, maxChars = 22) {
+  const chars = Array.from(String(str || '').trim());
+  if (chars.length <= maxChars) return chars.join('');
+  return chars.slice(0, maxChars).join('') + '...';
 }
 
 function escapeRegex(str) {
@@ -764,16 +772,45 @@ async function getUserClient(userId) {
   return clientConnectPromises[uid];
 }
 
-// Cached getDialogs (rate-limited to max once per 5 minutes per user!)
+// Cached getDialogs (rate-limited to max once per 5 minutes per user, with 15s timeout + reconnect!)
 async function getCachedDialogs(userId, client, forceRefresh = false) {
   const uid = String(userId);
   const cached = dialogsCache.get(uid);
   if (!forceRefresh && cached && (Date.now() - cached.ts < DIALOGS_CACHE_TTL_MS)) {
     return cached.dialogs;
   }
-  const dialogs = await client.getDialogs({ limit: 100 });
-  dialogsCache.set(uid, { dialogs, ts: Date.now() });
-  return dialogs;
+
+  const fetchWithTimeout = async (c) => Promise.race([
+    c.getDialogs({ limit: 200 }),
+    new Promise((_, reject) => setTimeout(() => reject(new Error('DIALOGS_TIMEOUT')), 15000))
+  ]);
+
+  try {
+    const dialogs = await fetchWithTimeout(client);
+    dialogsCache.set(uid, { dialogs, ts: Date.now() });
+    return dialogs;
+  } catch (err) {
+    console.warn(`⚠️ getDialogs failed for ${uid}: ${err.message}`);
+    if (isFatalAuthError(err)) throw err;
+
+    // Reconnect stale MTProto socket once and retry
+    try {
+      await destroyUserClient(uid, false);
+      const freshClient = await getUserClient(uid);
+      if (freshClient) {
+        const dialogs = await fetchWithTimeout(freshClient);
+        dialogsCache.set(uid, { dialogs, ts: Date.now() });
+        return dialogs;
+      }
+    } catch (retryErr) {
+      console.warn(`⚠️ getDialogs retry failed for ${uid}: ${retryErr.message}`);
+    }
+
+    if (cached && Array.isArray(cached.dialogs) && cached.dialogs.length > 0) {
+      return cached.dialogs;
+    }
+    throw err;
+  }
 }
 
 // Cached Entity Resolver (ZERO getDialogs/ImportChatInvite spam in poller!)
@@ -1542,37 +1579,67 @@ bot.on('callback_query', async (query) => {
     return;
   }
 
-  // 1-Click Source Picker
-  if (data === 'pick_src') {
-    await safeAnswerCallback(query.id);
+  // Shared 1-Click Channel Picker for Source & Destination
+  async function handleChannelPicker(kind) {
+    const isSrc = kind === 'src';
+    const sessionState = isSrc ? 'awaiting_source' : 'awaiting_dest';
+    const fallbackPrompt = isSrc
+      ? '📥 <b>Source Channel ka username, ID ya private invite link bhejo:</b>\n(Jaise: <code>@example_source_channel</code> ya <code>-100...</code> ya <code>https://t.me/+...</code>)\n\n💡 <i>Tip: Ya us channel ka koi 1 post direct yahan forward kar dein!</i>'
+      : '📤 <b>Destination Channel ka username ya ID bhejo:</b>\n(Jaise: <code>@my_channel_name</code> ya <code>-100...</code>)\n<i>⚠️ Bot ko wahan Admin banana zaroori hai!</i>\n\n💡 <i>Tip: Ya apne channel ka koi 1 post yahan forward kar dein!</i>';
+
     const client = await getUserClient(userId);
     if (!client) {
-      userSessions[userId] = 'awaiting_source';
-      await safeSendMessage(chatId, '📥 <b>Source Channel ka username, ID ya private invite link bhejo:</b>\n(Jaise: <code>@example_source_channel</code> ya <code>-100...</code> ya <code>https://t.me/+...</code>)', { parse_mode: 'HTML' });
+      userSessions[userId] = sessionState;
+      await safeSendMessage(chatId, fallbackPrompt, { parse_mode: 'HTML' });
       return;
     }
 
     await safeSendMessage(chatId, '⏳ <i>Aapke joined channels load ho rahe hain...</i>', { parse_mode: 'HTML' });
     try {
-      const dialogs = await getCachedDialogs(userId, client, true);
-      const channels = dialogs.filter(d => d.isChannel || d.isGroup);
+      const dialogs = await getCachedDialogs(userId, client, false);
+      const channels = dialogs.filter(d =>
+        d.isChannel || d.isGroup || (d.entity && (d.entity.className === 'Channel' || d.entity.className === 'Chat'))
+      );
 
-      const buttons = [];
-      for (const ch of channels.slice(0, 15)) {
-        const rawTitle = (ch.title || ch.name || (ch.entity && (ch.entity.title || ch.entity.username)) || `Channel ${ch.id}`).trim();
-        const displayTitle = rawTitle.length > 25 ? rawTitle.substring(0, 22) + '...' : rawTitle;
-        buttons.push([{ text: `📢 ${displayTitle}`, callback_data: `set_src_id_${ch.id}` }]);
+      if (channels.length === 0) {
+        userSessions[userId] = sessionState;
+        await safeSendMessage(chatId, `⚠️ <b>Koi channel/group list me nahi mila.</b>\n\n${fallbackPrompt}`, { parse_mode: 'HTML' });
+        return;
       }
-      buttons.push([{ text: '⌨️ Type Manually Instead', callback_data: 'type_src' }]);
 
-      await safeSendMessage(chatId, '📥 <b>Source Channel chunein (Jahan se content copy karna hai):</b>', {
+      const prefix = isSrc ? '📢' : '📤';
+      const cbPrefix = isSrc ? 'set_src_id_' : 'set_dst_id_';
+      const buttons = [];
+      for (const ch of channels.slice(0, 25)) {
+        const rawTitle = (ch.title || ch.name || (ch.entity && (ch.entity.title || ch.entity.username)) || `Channel ${ch.id}`).trim();
+        const displayTitle = safeTruncate(rawTitle, 24) || `Channel ${ch.id}`;
+        buttons.push([{ text: `${prefix} ${displayTitle}`, callback_data: `${cbPrefix}${ch.id}` }]);
+      }
+      buttons.push([{ text: '⌨️ Type Manually Instead', callback_data: isSrc ? 'type_src' : 'type_dst' }]);
+
+      const headerMsg = isSrc
+        ? '📥 <b>Source Channel chunein (Jahan se content copy karna hai):</b>'
+        : '📤 <b>Destination Channel chunein (Jahan post bhejni hai):</b>\n<i>⚠️ Make sure Bot ko wahan ADMIN banaya hua hai!</i>';
+
+      const sent = await safeSendMessage(chatId, headerMsg, {
         parse_mode: 'HTML',
         reply_markup: { inline_keyboard: buttons }
       });
+      if (!sent) {
+        userSessions[userId] = sessionState;
+        await safeSendMessage(chatId, fallbackPrompt, { parse_mode: 'HTML' });
+      }
     } catch (e) {
-      userSessions[userId] = 'awaiting_source';
-      await safeSendMessage(chatId, '📥 <b>Source Channel ka username ya ID manually bhejo:</b>', { parse_mode: 'HTML' });
+      console.error(`❌ [${kind.toUpperCase()} PICKER ERROR]:`, e.message);
+      userSessions[userId] = sessionState;
+      await safeSendMessage(chatId, `⚠️ <b>Channels load karne me issue aaya (${escapeHtml(e.message)}).</b>\n\n${fallbackPrompt}`, { parse_mode: 'HTML' });
     }
+  }
+
+  // 1-Click Source Picker
+  if (data === 'pick_src') {
+    await safeAnswerCallback(query.id);
+    await handleChannelPicker('src');
     return;
   }
 
@@ -1594,34 +1661,7 @@ bot.on('callback_query', async (query) => {
   // 1-Click Destination Picker
   if (data === 'pick_dst') {
     await safeAnswerCallback(query.id);
-    const client = await getUserClient(userId);
-    if (!client) {
-      userSessions[userId] = 'awaiting_dest';
-      await safeSendMessage(chatId, '📤 <b>Destination Channel ka username ya ID bhejo:</b>\n(Jaise: <code>@my_channel_name</code> ya <code>-100...</code>)\n<i>⚠️ Bot ko wahan Admin banana zaroori hai!</i>', { parse_mode: 'HTML' });
-      return;
-    }
-
-    await safeSendMessage(chatId, '⏳ <i>Aapke channels load ho rahe hain...</i>', { parse_mode: 'HTML' });
-    try {
-      const dialogs = await getCachedDialogs(userId, client, true);
-      const channels = dialogs.filter(d => d.isChannel || d.isGroup);
-
-      const buttons = [];
-      for (const ch of channels.slice(0, 15)) {
-        const rawTitle = (ch.title || ch.name || (ch.entity && (ch.entity.title || ch.entity.username)) || `Channel ${ch.id}`).trim();
-        const displayTitle = rawTitle.length > 25 ? rawTitle.substring(0, 22) + '...' : rawTitle;
-        buttons.push([{ text: `📤 ${displayTitle}`, callback_data: `set_dst_id_${ch.id}` }]);
-      }
-      buttons.push([{ text: '⌨️ Type Manually Instead', callback_data: 'type_dst' }]);
-
-      await safeSendMessage(chatId, '📤 <b>Destination Channel chunein (Jahan post bhejni hai):</b>\n<i>⚠️ Make sure Bot ko wahan ADMIN banaya hua hai!</i>', {
-        parse_mode: 'HTML',
-        reply_markup: { inline_keyboard: buttons }
-      });
-    } catch (e) {
-      userSessions[userId] = 'awaiting_dest';
-      await safeSendMessage(chatId, '📤 <b>Apne Channel ka username ya ID manually bhejein:</b>', { parse_mode: 'HTML' });
-    }
+    await handleChannelPicker('dst');
     return;
   }
 
@@ -1662,7 +1702,7 @@ bot.on('callback_query', async (query) => {
     u.routes.forEach((r, idx) => {
       const rStat = r.isActive ? '🟢' : '⏸️';
       const label = `${rStat} ${r.name || `Rule ${idx + 1}`}: ${r.source} ➡️ ${r.destination}`;
-      rBtns.push([{ text: label.slice(0, 58), callback_data: `rule_opts_${idx}` }]);
+      rBtns.push([{ text: safeTruncate(label, 52), callback_data: `rule_opts_${idx}` }]);
     });
     if (u.routes.length < 30) {
       rBtns.push([{ text: '➕ Add Forward Rule', callback_data: 'add_rule' }]);
@@ -1723,7 +1763,7 @@ Naye Rule ke liye <b>Source Channel</b> ka link, username ya ID bhejein:
     const rIdx = parseInt(data.replace('tog_rule_', ''), 10);
     if (u.routes[rIdx]) {
       u.routes[rIdx].isActive = !u.routes[rIdx].isActive;
-      if (rIdx === 0) u.isActive = u.routes[0].isActive;
+      u.isActive = u.routes.some(r => r.isActive);
       saveDb();
       await safeAnswerCallback(query.id, { text: 'Rule status updated!' });
       const m = getMainMenu(userId);
@@ -1753,16 +1793,15 @@ Naye Rule ke liye <b>Source Channel</b> ka link, username ya ID bhejein:
           u.header = promoted.header || '';
           u.footer = promoted.footer || '';
           u.lastPostId = promoted.lastPostId || 0;
-          u.isActive = Boolean(promoted.isActive);
         } else {
           u.source = 'Not Set';
           u.sourceId = '';
           u.destination = 'Not Set';
           u.destinationId = '';
           u.lastPostId = 0;
-          u.isActive = false;
         }
       }
+      u.isActive = u.routes.some(r => r.isActive);
       saveDb();
       await safeAnswerCallback(query.id, { text: 'Rule deleted!' });
       await safeSendMessage(chatId, '🗑️ <b>Rule delete ho gaya!</b>', { parse_mode: 'HTML' });
@@ -2039,7 +2078,7 @@ Private Channels aur sub-second live forwarding ke liye apna Telegram phone numb
         await safeAnswerCallback(query.id, { text: 'Set Source & Destination first!', show_alert: true });
       } else {
         u.isActive = !u.isActive;
-        syncPrimaryRoute(userId);
+        syncPrimaryRoute(userId, true);
         saveDb();
         await safeAnswerCallback(query.id, { text: u.isActive ? 'Forwarder LIVE!' : 'Forwarder PAUSED!' });
         const m3 = getMainMenu(userId);
@@ -2397,6 +2436,7 @@ Neeche button par click karke apni <b>Permanent Session Backup Key</b> Render me
       isActive: true
     };
     u.routes.push(newRule);
+    u.isActive = true;
     saveDb();
 
     // Immediately resolve new rule entities if userbot is connected
