@@ -552,7 +552,7 @@ function recordMessageMapping(srcNormId, srcMsgId, destChatId, destMsgId, routeI
   const key = `${srcNormId}_${srcMsgId}`;
   const list = messageMapping.get(key) || [];
   if (!list.some(item => item.destChatId === destChatId && item.destMsgId === destMsgId)) {
-    list.push({ destChatId, destMsgId, routeId });
+    list.push({ destChatId, destMsgId, routeId, ts: Date.now() });
   }
   messageMapping.set(key, list);
 
@@ -560,6 +560,42 @@ function recordMessageMapping(srcNormId, srcMsgId, destChatId, destMsgId, routeI
   while (messageMapping.size > 5000) {
     const oldest = messageMapping.keys().next().value;
     messageMapping.delete(oldest);
+  }
+}
+
+// Shared Synced Delete executor (used by both real-time DeletedMessage & 45s poll reconciliation)
+async function executeSyncedDelete(key, delId, tag = 'LIVE') {
+  const mappedList = messageMapping.get(key) || [];
+  if (mappedList.length === 0) return;
+
+  const remaining = [];
+  for (const mapped of mappedList) {
+    try {
+      await bot.deleteMessage(mapped.destChatId, mapped.destMsgId);
+      console.log(`🗑️ [SYNCED DELETE - ${tag}]: Post ${delId} deleted in ${mapped.destChatId}`);
+    } catch (e) {
+      const msg = e && e.message ? e.message : String(e);
+      const isPermanent =
+        msg.includes('message to delete not found') ||
+        msg.includes('MESSAGE_ID_INVALID') ||
+        msg.includes("can't be deleted") ||
+        msg.includes('not enough rights') ||
+        msg.includes('CHAT_ADMIN_REQUIRED');
+      if (isPermanent) {
+        if (!msg.includes('message to delete not found')) {
+          console.warn(`⚠️ [SYNCED DELETE PERMISSION/ERROR - ${tag}] Post ${delId} in ${mapped.destChatId}: ${msg}`);
+        }
+      } else {
+        console.warn(`⚠️ [SYNCED DELETE RETRY - ${tag}] Post ${delId} in ${mapped.destChatId}: ${msg}`);
+        remaining.push(mapped);
+      }
+    }
+  }
+
+  if (remaining.length === 0) {
+    messageMapping.delete(key);
+  } else {
+    messageMapping.set(key, remaining);
   }
 }
 
@@ -1028,6 +1064,7 @@ async function dispatchMessageToRoute({ userId, client, message, route, srcNormI
 
   const startTime = Date.now();
   let sentMsg = null;
+  const allSentMsgs = [];
 
   try {
     if (!isMedia) {
@@ -1044,6 +1081,7 @@ async function dispatchMessageToRoute({ userId, client, message, route, srcNormI
       for (let i = 0; i < chunks.length; i++) {
         const opts = i === 0 ? baseOptions : {};
         const res = await safeSendMessage(destChatId, chunks[i], opts);
+        if (res && res.message_id) allSentMsgs.push(res);
         if (i === 0) sentMsg = res;
       }
     } else {
@@ -1053,6 +1091,7 @@ async function dispatchMessageToRoute({ userId, client, message, route, srcNormI
         console.warn(`⚠️ [${tag} SKIPPED >48MB]: Post ${message.id} is ${(fileSize / 1024 / 1024).toFixed(1)} MB`);
         if (finalText) {
           sentMsg = await safeSendMessage(destChatId, finalText, baseOptions);
+          if (sentMsg && sentMsg.message_id) allSentMsgs.push(sentMsg);
         }
       } else {
         const buffer = await client.downloadMedia(message.media);
@@ -1060,6 +1099,7 @@ async function dispatchMessageToRoute({ userId, client, message, route, srcNormI
           // Non-downloadable media fallback -> send text if present
           if (finalText) {
             sentMsg = await safeSendMessage(destChatId, finalText, baseOptions);
+            if (sentMsg && sentMsg.message_id) allSentMsgs.push(sentMsg);
           }
         } else {
           // Caption length guard (Telegram Bot API max = 1024 chars)
@@ -1091,16 +1131,20 @@ async function dispatchMessageToRoute({ userId, client, message, route, srcNormI
           } else {
             sentMsg = await bot.sendDocument(destChatId, buffer, mediaOpts, { filename: customFilename || 'file.bin' });
           }
+          if (sentMsg && sentMsg.message_id) allSentMsgs.push(sentMsg);
 
           if (overflowText) {
-            await safeSendMessage(destChatId, overflowText.slice(0, 4000));
+            const ovRes = await safeSendMessage(destChatId, overflowText.slice(0, 4000));
+            if (ovRes && ovRes.message_id) allSentMsgs.push(ovRes);
           }
         }
       }
     }
 
-    if (sentMsg && sentMsg.message_id) {
-      recordMessageMapping(srcNormId, message.id, destChatId, sentMsg.message_id, route.id || 'default');
+    if (allSentMsgs.length > 0) {
+      for (const sm of allSentMsgs) {
+        recordMessageMapping(srcNormId, message.id, destChatId, sm.message_id, route.id || 'default');
+      }
       console.log(`⚡ [${tag} DELIVERED in ${Date.now() - startTime}ms]: Post ${message.id} ➡️ ${destChatId}`);
       return true;
     } else {
@@ -1257,7 +1301,10 @@ function attachRealTimeListener(userId, client) {
         const u = db[uid];
         if (!u || !u.isActive || isShuttingDown) return;
 
-        let normSrc = getNormalizedId(event.chatId || (event.peer && (event.peer.channelId || event.peer.chatId)));
+        const rawDelPeer = (event.chatId !== undefined && event.chatId !== null)
+          ? event.chatId
+          : (event.peer && (event.peer.channelId || event.peer.chatId));
+        const normSrc = getNormalizedId(rawDelPeer);
         const deletedIds = event.deletedIds || [];
 
         for (const delId of deletedIds) {
@@ -1274,17 +1321,12 @@ function attachRealTimeListener(userId, client) {
           }
 
           for (const key of matchingKeys) {
-            const mappedList = messageMapping.get(key) || [];
-            for (const mapped of mappedList) {
-              try {
-                await bot.deleteMessage(mapped.destChatId, mapped.destMsgId);
-                console.log(`🗑️ [SYNCED DELETE]: Post ${delId} deleted in ${mapped.destChatId}`);
-              } catch (e) {}
-            }
-            messageMapping.delete(key);
+            await executeSyncedDelete(key, delId, 'LIVE');
           }
         }
-      } catch (e) {}
+      } catch (e) {
+        console.warn('⚠️ Synced delete handler error:', e.message);
+      }
     }, new DeletedMessage({}));
   }
 
@@ -2551,7 +2593,7 @@ const pollerInterval = setInterval(async () => {
             if (!entity) continue;
 
             const srcNormId = getNormalizedId(entity.id || r.sourceId || r.source);
-            const messages = await userClient.getMessages(entity, { limit: 5 });
+            const messages = await userClient.getMessages(entity, { limit: 25 });
             if (!messages || messages.length === 0) continue;
 
             const lastId = r.id === 'rule_primary' ? (r.lastPostId || u.lastPostId || 0) : (r.lastPostId || 0);
@@ -2575,6 +2617,23 @@ const pollerInterval = setInterval(async () => {
               r.lastPostId = Math.max(r.lastPostId || 0, nm.id);
               if (r.id === 'rule_primary') u.lastPostId = Math.max(u.lastPostId || 0, nm.id);
               saveDb();
+            }
+
+            // Reconcile deletions (catches channel deletes even when Telegram skips push events)
+            const existingIds = new Set(messages.map(m => m.id));
+            const minFetchedId = Math.min(...messages.map(m => m.id));
+            const currentLastId = r.id === 'rule_primary' ? (r.lastPostId || u.lastPostId || 0) : (r.lastPostId || 0);
+            const srcPrefix = `${srcNormId}_`;
+            const nowMs = Date.now();
+            for (const [mKey, mappedList] of Array.from(messageMapping.entries())) {
+              if (!mKey.startsWith(srcPrefix)) continue;
+              const srcMsgId = parseInt(mKey.slice(srcPrefix.length), 10);
+              if (!Number.isFinite(srcMsgId)) continue;
+              if (srcMsgId < minFetchedId || (currentLastId > 0 && srcMsgId > currentLastId)) continue;
+              if (existingIds.has(srcMsgId)) continue;
+              const newestTs = mappedList.reduce((acc, it) => Math.max(acc, it.ts || 0), 0);
+              if (newestTs && (nowMs - newestTs < 5000)) continue;
+              await executeSyncedDelete(mKey, srcMsgId, 'POLLER SYNC');
             }
           } catch (pe) {
             if (isFatalAuthError(pe)) {
